@@ -322,3 +322,19 @@ Design rules:
   to build and deploy the Matter daemon binary, then revisit certification and
   additional ecosystem onboarding as Matter camera viewing support rolls out
   beyond SmartThings.
+
+## License
+
+OctoCam is available under the [MIT License](LICENSE). You can use, change and
+share it, as long as you keep the copyright and license notice.
+
+Some parts come from others and keep their own terms:
+
+- The HomeKit and Matter icons in `frontend/src/components/icons/selfhst.tsx`
+  are from [selfh.st/icons](https://selfh.st/icons/), licensed under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), and were changed to
+  follow the text color. The logos are trademarks of their owners.
+- Packages installed by npm and Cargo keep their own licenses.
+
+This is an independent project. It isn't affiliated with Pimoroni, the maker of
+the original OctoCam kit.

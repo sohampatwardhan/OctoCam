@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Minimal OctoCam HomeKit camera accessory daemon",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "main": "octocam-homekit.js",
   "scripts": {
     "start": "node octocam-homekit.js"
