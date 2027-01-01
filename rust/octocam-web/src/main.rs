@@ -11,6 +11,7 @@ mod spa;
 mod ssh_keys;
 mod streams;
 mod system;
+mod webauthn;
 mod wifi;
 mod wifi_setup;
 mod motion;
@@ -1539,7 +1540,6 @@ struct PasskeyRegFinishReq {
 
 #[derive(Deserialize)]
 struct PasskeyRegFinishResponse {
-    #[allow(dead_code)]
     clientDataJSON: String,
     attestationObject: String,
 }
@@ -1550,17 +1550,13 @@ struct PasskeyLoginFinishReq {
     id: String,
     #[allow(dead_code)]
     rawId: Option<String>,
-    #[allow(dead_code)]
     response: PasskeyLoginFinishResponse,
 }
 
 #[derive(Deserialize)]
 struct PasskeyLoginFinishResponse {
-    #[allow(dead_code)]
     clientDataJSON: String,
-    #[allow(dead_code)]
     authenticatorData: String,
-    #[allow(dead_code)]
     signature: String,
     #[allow(dead_code)]
     userHandle: Option<String>,
@@ -1624,8 +1620,8 @@ async fn api_passkey_register_finish(
         return Ok((StatusCode::UNAUTHORIZED, "Unauthorized").into_response());
     };
 
-    let Ok(Some((_challenge, challenge_user_id, purpose))) =
-        state.db.get_challenge(&payload.challenge_id)
+    let Ok(Some((challenge, challenge_user_id, purpose))) =
+        state.db.take_challenge(&payload.challenge_id)
     else {
         return Ok(Json(serde_json::json!({ "success": false, "error": "Invalid or expired challenge" })).into_response());
     };
@@ -1634,18 +1630,22 @@ async fn api_passkey_register_finish(
         return Ok(Json(serde_json::json!({ "success": false, "error": "Challenge mismatch" })).into_response());
     }
 
-    let _ = state.db.delete_challenge(&payload.challenge_id);
-
-    let cred_id_bytes = security::decode_base64_url(&payload.id)
-        .or_else(|_| security::decode_base64_url(payload.rawId.as_deref().unwrap_or_default()))
-        .unwrap_or_else(|_| payload.id.as_bytes().to_vec());
-
-    let pubkey_bytes = security::decode_base64_url(&payload.response.attestationObject)
-        .unwrap_or_default();
+    let (Ok(credential_id), Ok(client_data), Ok(attestation)) = (
+        security::decode_base64_url(&payload.id),
+        security::decode_base64_url(&payload.response.clientDataJSON),
+        security::decode_base64_url(&payload.response.attestationObject),
+    ) else {
+        return Ok(passkey_error("Malformed passkey"));
+    };
+    if let Err(error) =
+        webauthn::verify_registration(&challenge, &credential_id, &client_data, &attestation)
+    {
+        return Ok(passkey_error(error));
+    }
 
     match state
         .db
-        .add_passkey(user_id, &cred_id_bytes, &pubkey_bytes, &payload.name, None)
+        .add_passkey(user_id, &credential_id, &attestation, &payload.name, None)
     {
         Ok(_) => Ok(Json(serde_json::json!({ "success": true })).into_response()),
         Err(err) => Ok(Json(serde_json::json!({ "success": false, "error": err.to_string() })).into_response()),
@@ -1670,16 +1670,6 @@ async fn api_passkey_login_start(
 
     let host = request_hostname(&headers);
     let challenge_b64 = security::encode_base64_url(&challenge_bytes);
-    let passkeys = state.db.list_all_passkeys().unwrap_or_default();
-    let allow_credentials: Vec<serde_json::Value> = passkeys
-        .iter()
-        .map(|pk| {
-            serde_json::json!({
-                "type": "public-key",
-                "id": security::encode_base64_url(&pk.credential_id)
-            })
-        })
-        .collect();
 
     Ok(Json(serde_json::json!({
         "challenge_id": challenge_id,
@@ -1688,7 +1678,9 @@ async fn api_passkey_login_start(
             "challenge": challenge_b64,
             "timeout": 60000,
             "userVerification": "preferred",
-            "allowCredentials": allow_credentials
+            // Passkeys are discoverable, so the browser finds them itself. Listing
+            // them here would hand every credential ID to anyone who asks.
+            "allowCredentials": []
         }
     }))
     .into_response())
@@ -1698,32 +1690,51 @@ async fn api_passkey_login_finish(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PasskeyLoginFinishReq>,
 ) -> AppResult {
-    let Ok(Some((_challenge, _, purpose))) = state.db.get_challenge(&payload.challenge_id) else {
-        return Ok(Json(serde_json::json!({ "success": false, "error": "Invalid or expired challenge" })).into_response());
+    let Ok(Some((challenge, _, purpose))) = state.db.take_challenge(&payload.challenge_id) else {
+        return Ok(passkey_error("Invalid or expired challenge"));
     };
-
     if purpose != "login" {
-        return Ok(Json(serde_json::json!({ "success": false, "error": "Challenge mismatch" })).into_response());
+        return Ok(passkey_error("Challenge mismatch"));
     }
 
-    let _ = state.db.delete_challenge(&payload.challenge_id);
+    let (Ok(credential_id), Ok(client_data), Ok(auth_data), Ok(signature)) = (
+        security::decode_base64_url(&payload.id),
+        security::decode_base64_url(&payload.response.clientDataJSON),
+        security::decode_base64_url(&payload.response.authenticatorData),
+        security::decode_base64_url(&payload.response.signature),
+    ) else {
+        return Ok(passkey_error("Malformed passkey"));
+    };
 
-    let cred_id_bytes = security::decode_base64_url(&payload.id)
-        .or_else(|_| security::decode_base64_url(payload.rawId.as_deref().unwrap_or_default()))
-        .unwrap_or_else(|_| payload.id.as_bytes().to_vec());
-
-    let Some(passkey) = state.db.get_passkey_by_credential_id(&cred_id_bytes)? else {
-        return Ok(Json(serde_json::json!({ "success": false, "error": "Passkey not found" })).into_response());
+    let Some(passkey) = state.db.get_passkey_by_credential_id(&credential_id)? else {
+        return Ok(passkey_error("Passkey not found"));
+    };
+    let assertion = webauthn::Assertion {
+        client_data: &client_data,
+        auth_data: &auth_data,
+        signature: &signature,
+    };
+    let counter = match webauthn::verify_assertion(
+        &challenge,
+        &passkey.public_key,
+        passkey.counter,
+        &assertion,
+    ) {
+        Ok(counter) => counter,
+        Err(error) => return Ok(passkey_error(error)),
     };
 
     let Some(user) = state.db.get_user_by_id(passkey.user_id)? else {
-        return Ok(Json(serde_json::json!({ "success": false, "error": "User account not found" })).into_response());
+        return Ok(passkey_error("User account not found"));
     };
-
-    let _ = state.db.update_passkey_counter(passkey.id, passkey.counter + 1);
+    state.db.update_passkey_counter(passkey.id, counter)?;
 
     let response = Json(serde_json::json!({ "success": true, "redirect": "/" })).into_response();
     Ok(with_login_cookie_for_user(response, &state, user.id, &user.username))
+}
+
+fn passkey_error(message: &str) -> Response {
+    Json(serde_json::json!({ "success": false, "error": message })).into_response()
 }
 
 async fn api_passkeys_list(
@@ -2253,6 +2264,9 @@ fn captive_portal_listener_enabled() -> bool {
         })
         .unwrap_or(true)
 }
+
+#[cfg(test)]
+mod passkey_tests;
 
 #[cfg(test)]
 mod tests {

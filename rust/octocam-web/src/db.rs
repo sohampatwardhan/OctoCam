@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,7 @@ pub struct Passkey {
     pub id: i64,
     pub user_id: i64,
     pub credential_id: Vec<u8>,
+    /// The attestation object from registration, which contains the public key.
     pub public_key: Vec<u8>,
     pub counter: u32,
     pub name: String,
@@ -85,6 +86,16 @@ impl Database {
             );",
             [],
         )?;
+
+        // Counters were once incremented here on every login instead of being
+        // read from the authenticator. Clear those invented values so they
+        // don't reject real ones.
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < 1 {
+            conn.execute_batch(
+                "BEGIN; UPDATE passkeys SET counter = 0; PRAGMA user_version = 1; COMMIT;",
+            )?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -291,32 +302,6 @@ impl Database {
         Ok(passkeys)
     }
 
-    pub fn list_all_passkeys(&self) -> Result<Vec<Passkey>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, user_id, credential_id, public_key, counter, name, transports, created_at, last_used_at
-             FROM passkeys ORDER BY id DESC",
-        )?;
-        let pk_iter = stmt.query_map([], |row| {
-            Ok(Passkey {
-                id: row.get(0)?,
-                user_id: row.get(1)?,
-                credential_id: row.get(2)?,
-                public_key: row.get(3)?,
-                counter: row.get(4)?,
-                name: row.get(5)?,
-                transports: row.get(6)?,
-                created_at: row.get(7)?,
-                last_used_at: row.get(8)?,
-            })
-        })?;
-        let mut passkeys = Vec::new();
-        for pk in pk_iter {
-            passkeys.push(pk?);
-        }
-        Ok(passkeys)
-    }
-
     pub fn update_passkey_counter(&self, id: i64, new_counter: u32) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -362,29 +347,20 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_challenge(
+    /// Returns an unexpired challenge and removes it, so each works only once.
+    pub fn take_challenge(
         &self,
         challenge_id: &str,
     ) -> Result<Option<(Vec<u8>, Option<i64>, String)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT challenge, user_id, purpose FROM webauthn_challenges WHERE id = ?1 AND expires_at > strftime('%s', 'now')",
-        )?;
-        let mut rows = stmt.query(params![challenge_id])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?)))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn delete_challenge(&self, challenge_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM webauthn_challenges WHERE id = ?1",
+        conn.query_row(
+            "DELETE FROM webauthn_challenges
+             WHERE id = ?1 AND expires_at > CAST(strftime('%s', 'now') AS INTEGER)
+             RETURNING challenge, user_id, purpose",
             params![challenge_id],
-        )?;
-        Ok(())
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
     }
 }
 
