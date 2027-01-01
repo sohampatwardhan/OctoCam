@@ -25,6 +25,8 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 urlencoding = "2"
 rumqttc = { version = "0.25", features = ["use-rustls"] }
+ring = "0.17"
+ciborium = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
