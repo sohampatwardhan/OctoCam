@@ -40,10 +40,9 @@ export interface MotionFormState {
   motionEnabled: boolean
   motionUseSecondaryStream: boolean
   motionSensitivity: string
-  // A u64 bitmask. Kept as BigInt end-to-end in the UI — Number can't
-  // represent all 64 bits without precision loss (see api.ts's
-  // Settings.motion_zones comment). Serialized to a decimal string only when
-  // building the PUT patch.
+  // A 108-bit mask (12×9, row-major). Kept as BigInt end-to-end — Number
+  // can't represent it (see api.ts's Settings.motion_zones comment).
+  // Serialized to a decimal string only when building the PUT patch.
   motionZones: bigint
 }
 

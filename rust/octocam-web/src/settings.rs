@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::{env, fs, io, path::PathBuf};
 
@@ -12,6 +12,16 @@ pub const MAX_ENCODER_HEIGHT: i32 = 1080;
 /// the largest encoder-safe 4:3 preset (main) and the sub-stream default (sub).
 const ENCODER_FALLBACK_MAIN: (i32, i32) = (1296, 972);
 const ENCODER_FALLBACK_SUB: (i32, i32) = (640, 480);
+
+/// Detection-zone grid. The motion analysis frame is 4:3, so the mask is 12×9
+/// rather than a square: each cell then covers the same shape of scene the
+/// overlay paints. Bit `row * COLS + col` (row-major, 0 at the top-left) is
+/// set when that cell is monitored. 108 bits fit in a `u128`; the high bits
+/// stay clear.
+pub const MOTION_ZONE_COLS: usize = 12;
+pub const MOTION_ZONE_ROWS: usize = 9;
+pub const MOTION_ZONE_COUNT: usize = MOTION_ZONE_COLS * MOTION_ZONE_ROWS;
+pub const MOTION_ZONES_ALL: u128 = (1u128 << MOTION_ZONE_COUNT) - 1;
 
 /// A stored credential that refuses to print itself.
 ///
@@ -97,7 +107,13 @@ pub struct Settings {
     pub scheduled_reboot_time: String,
     pub scheduled_reboot_days: String,
     pub noir_mode: bool,
-    pub motion_zones: u64,
+    /// 12×9 zone mask. Serialized as a decimal string: a JSON number cannot
+    /// hold all 108 bits, and neither can a JavaScript `Number`.
+    #[serde(
+        serialize_with = "serialize_motion_zones",
+        deserialize_with = "deserialize_motion_zones"
+    )]
+    pub motion_zones: u128,
     pub hksv_enabled: bool,
 
     // MQTT publishing to a Home Assistant broker. Disabled by default so the
@@ -272,7 +288,7 @@ impl Default for Settings {
             scheduled_reboot_time: "04:00".to_string(),
             scheduled_reboot_days: default_weekdays(),
             noir_mode: false,
-            motion_zones: u64::MAX,
+            motion_zones: MOTION_ZONES_ALL,
             hksv_enabled: false,
             mqtt_enabled: false,
             mqtt_host: String::new(),
@@ -407,13 +423,9 @@ pub fn public_settings(settings: &Settings) -> Value {
             .unwrap_or(false);
         map.remove("mqtt_password");
         map.insert("mqtt_password_set".to_string(), Value::Bool(password_set));
-        // motion_zones is a u64 bitmask; as a bare JSON number it can exceed
-        // JS's Number.MAX_SAFE_INTEGER (2^53-1) and lose precision in the
-        // browser. Emit it as a decimal string instead — u64_value() above
-        // already accepts a Value::String on the way back in via PUT.
-        if let Some(zones) = map.get("motion_zones").and_then(|v| v.as_u64()) {
-            map.insert("motion_zones".to_string(), Value::String(zones.to_string()));
-        }
+        // motion_zones is already a decimal string (see serialize_motion_zones):
+        // a JSON number cannot round-trip all 108 bits, and a JS Number would
+        // lose them past 2^53-1.
     }
     value
 }
@@ -535,7 +547,7 @@ pub fn validate_map(raw: &Map<String, Value>) -> Settings {
         1,
         100,
     );
-    settings.motion_zones = u64_value(&map, "motion_zones", settings.motion_zones);
+    settings.motion_zones = motion_zones_value(&map, settings.motion_zones);
     settings.motion_use_secondary_stream = bool_value(
         &map,
         "motion_use_secondary_stream",
@@ -857,21 +869,88 @@ fn float_value(map: &Map<String, Value>, key: &str, default: f64, min: f64, max:
     value.unwrap_or(default).clamp(min, max)
 }
 
-fn u64_value(map: &Map<String, Value>, key: &str, default: u64) -> u64 {
-    match map.get(key) {
-        Some(Value::Number(value)) => value.as_u64().unwrap_or(default),
-        Some(Value::String(value)) => {
-            let val_str = value.trim();
-            if let Some(hex_str) = val_str.strip_prefix("0x") {
-                u64::from_str_radix(hex_str, 16).unwrap_or(default)
-            } else if let Ok(val) = val_str.parse::<u64>() {
-                val
-            } else {
-                u64::from_str_radix(val_str, 16).unwrap_or(default)
+/// Expand a legacy 8×8 mask (bit = row * 8 + col) onto the 12×9 grid by
+/// sampling the old cell under each new cell's center. An all-on or all-off
+/// mask stays all-on or all-off; a painted region keeps its place in the frame.
+fn upsample_legacy_motion_zones(legacy: u64) -> u128 {
+    let mut zones = 0u128;
+    for row in 0..MOTION_ZONE_ROWS {
+        for col in 0..MOTION_ZONE_COLS {
+            // Center of the new cell, in old-grid coordinates. Integer form of
+            // floor(((col + 0.5) / 12) * 8) and the same for rows.
+            let old_col = (col * 2 + 1) / 3;
+            let old_row = ((row * 2 + 1) * 4) / 9;
+            let old_index = old_row * 8 + old_col;
+            if legacy & (1u64 << old_index) != 0 {
+                zones |= 1u128 << (row * MOTION_ZONE_COLS + col);
             }
         }
+    }
+    zones
+}
+
+fn parse_motion_zones_str(raw: &str) -> Option<u128> {
+    let raw = raw.trim();
+    let bits = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u128::from_str_radix(hex, 16).ok()?
+    } else {
+        raw.parse::<u128>().ok()?
+    };
+    Some(bits & MOTION_ZONES_ALL)
+}
+
+/// A JSON number is the pre-12×9 on-disk format (a `u64`, at most 8×8). A
+/// string is the current 108-bit mask. The two have to stay distinct: a new
+/// mask can also be smaller than 2^64 when only the top of the frame is armed.
+fn motion_zones_value(map: &Map<String, Value>, default: u128) -> u128 {
+    match map.get("motion_zones") {
+        Some(Value::Number(value)) => value
+            .as_u64()
+            .map(upsample_legacy_motion_zones)
+            .unwrap_or(default),
+        Some(Value::String(value)) => parse_motion_zones_str(value).unwrap_or(default),
         _ => default,
     }
+}
+
+fn serialize_motion_zones<S>(zones: &u128, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&zones.to_string())
+}
+
+fn deserialize_motion_zones<'de, D>(deserializer: D) -> Result<u128, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = u128;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter
+                .write_str("a 12x9 motion-zone mask as a decimal string, or a legacy 8x8 integer")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u128, E> {
+            Ok(upsample_legacy_motion_zones(value))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<u128, E> {
+            if value < 0 {
+                return Err(E::custom("motion_zones must be non-negative"));
+            }
+            Ok(upsample_legacy_motion_zones(value as u64))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u128, E> {
+            parse_motion_zones_str(value).ok_or_else(|| E::custom("invalid motion_zones"))
+        }
+    }
+
+    deserializer.deserialize_any(Visitor)
 }
 
 #[cfg(test)]
@@ -1260,17 +1339,17 @@ mod tests {
 
     #[test]
     fn public_settings_emits_motion_zones_as_decimal_string() {
-        // u64::MAX as a bare JSON number would lose precision once it hits a
-        // JS Number (max safe integer is 2^53-1) — public_settings() must
-        // serialize it as a decimal string instead.
+        // The full 108-bit mask does not fit in a JS Number (max safe integer
+        // is 2^53-1) or in a JSON number that round-trips, so public_settings()
+        // must hand the browser a decimal string.
         let settings = Settings {
-            motion_zones: u64::MAX,
+            motion_zones: MOTION_ZONES_ALL,
             ..Settings::default()
         };
         let value = public_settings(&settings);
         assert_eq!(
             value.get("motion_zones"),
-            Some(&Value::String(u64::MAX.to_string()))
+            Some(&Value::String(MOTION_ZONES_ALL.to_string()))
         );
 
         let settings = Settings {
@@ -1282,6 +1361,47 @@ mod tests {
             value.get("motion_zones"),
             Some(&Value::String("42".to_string()))
         );
+    }
+
+    #[test]
+    fn legacy_8x8_zone_mask_upsamples_onto_12x9() {
+        // On-disk values from before the 12×9 grid are JSON numbers.
+        let mut all = Map::new();
+        all.insert("motion_zones".into(), Value::from(u64::MAX));
+        assert_eq!(validate_map(&all).motion_zones, MOTION_ZONES_ALL);
+
+        let mut none = Map::new();
+        none.insert("motion_zones".into(), Value::from(0_u64));
+        assert_eq!(validate_map(&none).motion_zones, 0);
+
+        // Bottom row of the old 8×8 grid (bits 56..63) lands on the bottom
+        // row of the 12×9 grid and nowhere above it.
+        let mut bottom = Map::new();
+        bottom.insert("motion_zones".into(), Value::from(0xFFu64 << 56));
+        let zones = validate_map(&bottom).motion_zones;
+        for col in 0..MOTION_ZONE_COLS {
+            assert_ne!(zones & (1u128 << (8 * MOTION_ZONE_COLS + col)), 0);
+        }
+        for row in 0..8 {
+            for col in 0..MOTION_ZONE_COLS {
+                assert_eq!(zones & (1u128 << (row * MOTION_ZONE_COLS + col)), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn motion_zone_string_is_the_12x9_mask_not_a_legacy_grid() {
+        // A decimal string is the current format, even when the value happens
+        // to fit in 64 bits. Re-running the 8×8 upsample on it would move cells.
+        let mut map = Map::new();
+        map.insert("motion_zones".into(), Value::String("42".into()));
+        assert_eq!(validate_map(&map).motion_zones, 42);
+
+        map.insert(
+            "motion_zones".into(),
+            Value::String(MOTION_ZONES_ALL.to_string()),
+        );
+        assert_eq!(validate_map(&map).motion_zones, MOTION_ZONES_ALL);
     }
 
     #[test]

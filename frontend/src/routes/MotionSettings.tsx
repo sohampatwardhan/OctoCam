@@ -6,17 +6,15 @@ import { useSettings, useUpdateSettings } from "@/hooks/useSettings"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { MotionSection } from "@/components/stream/MotionSection"
+import { ALL_MOTION_ZONES, MotionSection } from "@/components/stream/MotionSection"
 import type { MotionFormPatch, MotionFormState } from "@/components/stream/types"
 import { isFormDirty, useReportUnsavedChanges } from "@/hooks/useUnsavedChanges"
-
-const ALL_ZONES = (1n << 64n) - 1n
 
 function parseMotionZones(raw: string): bigint {
   try {
     return BigInt(raw)
   } catch {
-    return ALL_ZONES
+    return ALL_MOTION_ZONES
   }
 }
 
