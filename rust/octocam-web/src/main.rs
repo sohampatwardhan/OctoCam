@@ -789,7 +789,16 @@ async fn api_setup_post(
     State(state): State<Arc<AppState>>,
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Response {
+    // This creates an admin and logs the caller in without asking who they are,
+    // so it works only while there is no account to protect. The lock covers the
+    // whole setup: joining Wi-Fi takes long enough for a second request to slip in.
+    static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _setup = SETUP.lock().await;
+
     let mut current = settings::load_settings(&state.config_path);
+    if current.setup_complete || state.db.has_users().unwrap_or(true) {
+        return api::ApiError::conflict("Setup is already finished.").into_response();
+    }
 
     let admin_username = body
         .remove("admin_username")
@@ -863,6 +872,8 @@ async fn api_setup_post(
     merge_settings(&mut current, validated);
     notify_settings_changed(&state);
     if let Err(error) = settings::save_settings(&state.config_path, &current) {
+        // Leave nothing behind, or the account would block another attempt.
+        let _ = state.db.delete_user(user.id);
         return api::ApiError::internal(error.to_string()).into_response();
     }
 

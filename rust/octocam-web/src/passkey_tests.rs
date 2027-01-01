@@ -383,3 +383,57 @@ fn invented_counters_are_cleared_once() {
     drop(db);
     assert_eq!(counter(&db::Database::init(&path).unwrap()), 9);
 }
+
+/// Setup creates an admin and logs the caller in, so it must be a one-time door.
+#[tokio::test]
+async fn setup_cannot_be_repeated_once_finished() {
+    let device = Device::new();
+    let done = settings::Settings {
+        setup_complete: true,
+        ..Default::default()
+    };
+    settings::save_settings(&device.state.config_path, &done).unwrap();
+
+    let response = attempt_setup(&device).await;
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+    assert!(device.state.db.get_user_by_username("intruder").unwrap().is_none());
+}
+
+/// A missing or damaged settings file reads as "setup not finished", but the
+/// accounts are still there, so setup must stay closed.
+#[tokio::test]
+async fn setup_stays_closed_while_accounts_exist() {
+    let device = Device::new();
+
+    let response = attempt_setup(&device).await;
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+    assert!(device.state.db.get_user_by_username("intruder").unwrap().is_none());
+}
+
+async fn attempt_setup(device: &Device) -> Response {
+    let body = json!({
+        "admin_username": "intruder",
+        "admin_password": "pw",
+        "admin_password_confirm": "pw",
+    });
+    let Value::Object(body) = body else { unreachable!() };
+    api_setup_post(State(device.state.clone()), Json(body)).await
+}
+
+#[tokio::test]
+async fn failed_first_setup_can_be_tried_again() {
+    let device = Device::new();
+    device.state.db.delete_user(1).unwrap();
+    // A folder where the settings file belongs makes saving fail.
+    std::fs::create_dir(&device.state.config_path).unwrap();
+
+    let response = attempt_setup(&device).await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+    assert!(!device.state.db.has_users().unwrap());
+}
