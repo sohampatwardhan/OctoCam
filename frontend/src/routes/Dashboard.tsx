@@ -10,8 +10,8 @@ export default function Dashboard() {
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <StreamPreview />
         <div className="flex flex-col gap-6">
-          <StreamHealthCard />
           <ClientsCard />
+          <StreamHealthCard />
         </div>
       </div>
     </div>

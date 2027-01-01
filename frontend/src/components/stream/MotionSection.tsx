@@ -8,8 +8,12 @@ import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import type { MotionFormPatch, MotionFormState } from "@/components/stream/types"
 
-const ALL_ZONES = (1n << 64n) - 1n
-const ZONE_COUNT = 64
+// 12×9 matches a 4:3 frame, so each cell is square on the scene. 108 bits,
+// row-major — the same layout motion.rs's zone_index and settings.rs's mask use.
+const ZONE_COLS = 12
+const ZONE_ROWS = 9
+const ZONE_COUNT = ZONE_COLS * ZONE_ROWS
+export const ALL_MOTION_ZONES = (1n << BigInt(ZONE_COUNT)) - 1n
 const DEFAULT_ASPECT = "4 / 3"
 
 /** Whether a drag marks cells as monitored or ignored. */
@@ -33,8 +37,8 @@ interface MotionSectionProps {
   onChange: (patch: MotionFormPatch) => void
 }
 
-// Motion detection enable, sensitivity, and the 8x8 zone bitmask editor.
-// Bit N of `motionZones` (0..63, row-major, see motion.rs's grid_idx mapping)
+// Motion detection enable, sensitivity, and the 12×9 zone bitmask editor.
+// Bit N of `motionZones` (0..107, row-major, see motion.rs's zone_index)
 // is set when that cell is MONITORED for motion; clearing a bit excludes
 // that region (e.g. a road or a tree) from triggering detection.
 export function MotionSection({ value, resolution, onChange }: MotionSectionProps) {
@@ -105,7 +109,7 @@ export function MotionSection({ value, resolution, onChange }: MotionSectionProp
                 variant="secondary"
                 size="xs"
                 disabled={!value.motionEnabled}
-                onClick={() => onChange({ motionZones: ALL_ZONES })}
+                onClick={() => onChange({ motionZones: ALL_MOTION_ZONES })}
               >
                 Monitor all
               </Button>
@@ -269,7 +273,7 @@ function MotionZoneGrid({
           <p className="text-sm">Loading...</p>
         </div>
       ) : (
-        <div className="relative grid size-full grid-cols-8 grid-rows-8">
+        <div className="relative grid size-full grid-cols-12 grid-rows-9">
           {Array.from({ length: ZONE_COUNT }, (_, index) => {
             const active = (mask & (1n << BigInt(index))) !== 0n
             return (

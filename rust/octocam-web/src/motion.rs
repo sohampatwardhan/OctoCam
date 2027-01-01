@@ -1,5 +1,5 @@
 use crate::mediamtx::VersionCheckResult;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, MOTION_ZONE_COLS, MOTION_ZONE_ROWS};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
@@ -38,6 +38,16 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// consumed part of a frame, which would desync every subsequent frame. So a
 /// timeout must always restart ffmpeg; it can never simply retry the read.
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Map a pixel of the 80×60 analysis frame onto the 12×9 zone grid.
+///
+/// 80 and 60 are not divisible by 12 and 9, so cells differ by a pixel. Integer
+/// division still lands every pixel in `0..108`, and every cell is reached.
+fn zone_index(x: usize, y: usize) -> usize {
+    let col = x * MOTION_ZONE_COLS / 80;
+    let row = y * MOTION_ZONE_ROWS / 60;
+    row * MOTION_ZONE_COLS + col
+}
 
 /// Reconnect delays, in order, for consecutive failed sessions. Every second
 /// spent here is a second of missed motion, so the first few retries are
@@ -525,15 +535,10 @@ pub fn spawn_motion_detector(
                             for idx in 0..4800 {
                                 let x = idx % 80;
                                 let y = idx / 80;
+                                let grid_idx = zone_index(x, y);
 
-                                // Map 80x60 to 8x8 grid:
-                                // col: x / 10 (0..7)
-                                // row: y / 7.5 (0..7)
-                                let col = x / 10;
-                                let row = (y as f64 / 7.5) as usize;
-                                let grid_idx = row.min(7) * 8 + col.min(7);
-
-                                let active = (current_settings.motion_zones & (1u64 << grid_idx)) != 0;
+                                let active =
+                                    (current_settings.motion_zones & (1u128 << grid_idx)) != 0;
 
                                 let diff = (current_frame[idx] as i16 - previous_frame[idx] as i16).abs();
                                 if diff > 25 {
@@ -916,6 +921,24 @@ mod tests {
         let malformed = dir.path().join("malformed.json");
         std::fs::write(&malformed, "not json").unwrap();
         assert!(!mediamtx_supports_secondary_fix(&malformed));
+    }
+
+    #[test]
+    fn zone_index_covers_every_cell_of_the_12_by_9_grid() {
+        let mut seen = [false; 108];
+        for y in 0..60 {
+            for x in 0..80 {
+                let index = zone_index(x, y);
+                assert!(index < 108, "pixel ({x}, {y}) mapped to {index}");
+                seen[index] = true;
+            }
+        }
+        assert!(seen.iter().all(|hit| *hit), "a 12x9 cell received no pixels");
+        // Corners of the analysis frame land on the corners of the grid.
+        assert_eq!(zone_index(0, 0), 0);
+        assert_eq!(zone_index(79, 0), 11);
+        assert_eq!(zone_index(0, 59), 8 * 12);
+        assert_eq!(zone_index(79, 59), 8 * 12 + 11);
     }
 
     #[test]

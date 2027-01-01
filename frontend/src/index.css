@@ -70,7 +70,8 @@
        reconnecting and cannot currently see the scene. */
     --warning: #b06a00;
     --border: #d6dee5;
-    --input: #fbfcfd;
+    /* Field edges. Darker than --border so an empty input reads against a white card. */
+    --input: #7e92a2;
     --ring: #2f7dd3;
     --chart-1: #c5462d;
     --chart-2: #2f7dd3;
@@ -108,7 +109,7 @@
         --success: #34c98d;
         --warning: #e0a33c;
         --border: #2a3742;
-        --input: #1c2732;
+        --input: #8aa0b0;
         --ring: #4a9de8;
         --chart-1: #e0674c;
         --chart-2: #4a9de8;

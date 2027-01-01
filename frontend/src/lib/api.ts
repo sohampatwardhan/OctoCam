@@ -204,11 +204,11 @@ export interface Settings {
   motion_enabled: boolean
   motion_use_secondary_stream: boolean
   motion_sensitivity: number
-  // A u64 bitmask server-side. public_settings() (settings.rs) emits it as a
-  // decimal STRING (not a JSON number) because 64-bit values routinely
-  // exceed Number.MAX_SAFE_INTEGER and would silently lose precision in JS.
-  // Read/write it with BigInt, never Number. u64_value() (settings.rs)
-  // accepts a Value::String on the way back in via PUT.
+  // A 108-bit mask (12×9 grid) server-side. public_settings() emits it as a
+  // decimal STRING because the value exceeds Number.MAX_SAFE_INTEGER.
+  // Read/write it with BigInt, never Number. motion_zones_value() accepts
+  // that string on PUT. A JSON number is the legacy 8×8 mask and is expanded
+  // server-side.
   motion_zones: string
   hksv_enabled: boolean
   text_overlay_enabled: boolean

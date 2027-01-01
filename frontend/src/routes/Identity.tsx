@@ -53,7 +53,7 @@ export default function Identity() {
       {isError ? (
         <p className="text-sm text-muted-foreground">Device unreachable.</p>
       ) : (
-        <Card className="max-w-xl">
+        <Card>
           <CardHeader>
             <CardTitle>Device identity</CardTitle>
             <CardDescription>How this camera identifies itself to you and to other apps.</CardDescription>
