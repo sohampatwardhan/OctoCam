@@ -13,3 +13,6 @@ dist/
 target/
 rust/**/target/
 node_modules/
+
+# Git worktrees
+.worktrees/

@@ -14,6 +14,7 @@ import Login from "@/routes/Login"
 import Matter from "@/routes/Matter"
 import MotionSettings from "@/routes/MotionSettings"
 import MqttSettings from "@/routes/MqttSettings"
+import Overview from "@/routes/Overview"
 import Setup from "@/routes/Setup"
 import SshKeys from "@/routes/SshKeys"
 import StreamSettings from "@/routes/StreamSettings"
@@ -51,14 +52,15 @@ export default function App() {
       >
         <Route path="/" element={<Dashboard />} />
         <Route path="settings">
-          <Route index element={<Navigate to="/settings/account" replace />} />
+          <Route index element={<Navigate to="/settings/overview" replace />} />
           <Route element={<AdminGate />}>
             {ADMIN_ONLY_SETTINGS_SLUGS.map((slug) => (
               <Route key={slug} path={slug} element={ADMIN_ONLY_PAGES[slug]} />
             ))}
           </Route>
+          <Route path="overview" element={<Overview />} />
           <Route path="account" element={<Account />} />
-          <Route path="*" element={<Navigate to="/settings/account" replace />} />
+          <Route path="*" element={<Navigate to="/settings/overview" replace />} />
         </Route>
 
         <Route path="identity" element={<Navigate to="/settings/identity" replace />} />
